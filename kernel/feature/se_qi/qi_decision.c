@@ -420,7 +420,7 @@ static bool qi_compute_av_user_shadow(u32 ssid, u32 tsid, u16 tclass, struct av_
     avd->allowed = 0;
     avd->auditallow = 0;
     avd->auditdeny = 0xffffffffu;
-    avd->seqno = live_pol->latest_granting;
+    avd->seqno = unlikely(READ_ONCE(g_qi_late_seqno_norm)) ? 1u : live_pol->latest_granting;
     avd->flags = 0;
 
     spdb = &shadow_pol->policydb;
@@ -564,8 +564,15 @@ static void qi_compute_av_replace(u32 ssid, u32 tsid, u16 orig_tclass, struct av
 
 static void qi_compute_av_user_replace(u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd)
 {
-    if (!qi_compute_av_user_shadow(ssid, tsid, tclass, avd))
+    if (!qi_compute_av_user_shadow(ssid, tsid, tclass, avd)) {
         qi_call_orig_compute_av_user(ssid, tsid, tclass, avd);
+        if (unlikely(READ_ONCE(g_qi_late_seqno_norm) && avd && avd->seqno > 1u)) {
+            rcu_read_lock();
+            if (rcu_dereference(selinux_state.policy) == READ_ONCE(g_qi_live_base))
+                avd->seqno = 1u;
+            rcu_read_unlock();
+        }
+    }
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
@@ -669,6 +676,66 @@ static int qi_kp_compute_av(struct kprobe *p, struct pt_regs *regs)
     return 1;
 }
 
+static bool qi_compute_av_user_live_norm(u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd)
+{
+    struct selinux_policy *live_pol;
+    struct policydb *lpdb;
+    struct sidtab_entry *sentry, *tentry;
+    struct context *sctx, *tctx;
+
+    rcu_read_lock();
+    live_pol = rcu_dereference(selinux_state.policy);
+    if (unlikely(!live_pol || !qi_selinux_initialized() || live_pol != READ_ONCE(g_qi_live_base))) {
+        rcu_read_unlock();
+        return false;
+    }
+
+    avd->allowed = 0;
+    avd->auditallow = 0;
+    avd->auditdeny = 0xffffffffu;
+    avd->seqno = 1u;
+    avd->flags = 0;
+
+    lpdb = &live_pol->policydb;
+
+    sentry = qi_call_sidtab_force(live_pol->sidtab, ssid);
+    if (unlikely(!sentry))
+        goto out;
+    if (unlikely(sentry->context.len)) {
+        sentry = qi_call_sidtab_force(live_pol->sidtab, SECINITSID_UNLABELED);
+        if (unlikely(!sentry))
+            goto out;
+    }
+    sctx = &sentry->context;
+
+    if (ebitmap_get_bit(&lpdb->permissive_map, sctx->type))
+        avd->flags |= AVD_FLAGS_PERMISSIVE;
+
+    tentry = qi_call_sidtab_force(live_pol->sidtab, tsid);
+    if (unlikely(!tentry))
+        goto out;
+    if (unlikely(tentry->context.len)) {
+        tentry = qi_call_sidtab_force(live_pol->sidtab, SECINITSID_UNLABELED);
+        if (unlikely(!tentry))
+            goto out;
+    }
+    tctx = &tentry->context;
+
+    if (unlikely(!tclass)) {
+        if (lpdb->allow_unknown)
+            avd->allowed = 0xffffffffu;
+        goto out;
+    }
+    if (unlikely(tclass > lpdb->p_classes.nprim))
+        goto out;
+
+    qi_call_context_compute_av(lpdb, sctx, tctx, tclass, avd, NULL);
+
+out:
+    rcu_read_unlock();
+    return true;
+}
+
 static int qi_kp_compute_av_user(struct kprobe *p, struct pt_regs *regs)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
@@ -686,8 +753,12 @@ static int qi_kp_compute_av_user(struct kprobe *p, struct pt_regs *regs)
     if (unlikely(state != &selinux_state))
         return 0;
 #endif
-    if (!qi_compute_av_user_shadow(ssid, tsid, tclass, avd))
-        return 0;
+    if (!qi_compute_av_user_shadow(ssid, tsid, tclass, avd)) {
+        if (likely(!READ_ONCE(g_qi_late_seqno_norm)))
+            return 0;
+        if (!qi_compute_av_user_live_norm(ssid, tsid, tclass, avd))
+            return 0;
+    }
     qi_kprobe_return_to_caller(regs);
     return 1;
 }

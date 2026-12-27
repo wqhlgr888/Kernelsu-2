@@ -107,6 +107,7 @@ extern u32 g_qi_su_type;
 extern u32 g_qi_su_sid;
 extern u32 g_qi_base_types_nprim;
 extern bool g_qi_armed;
+extern bool g_qi_late_seqno_norm;
 
 /* qi_patch.c */
 #ifdef CONFIG_KSU_SE_QI_INLINE

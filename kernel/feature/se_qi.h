@@ -22,6 +22,7 @@ void ksu_qi_handle_sepolicy_abort(struct selinux_policy *new_pol);
 
 const char *ksu_qi_map_domain(const char *domain);
 int ksu_qi_ctx_to_sid_force(const char *ctx, u32 len, u32 *sid);
+void ksu_qi_late_load_sanitize(void);
 
 #else /* !CONFIG_KSU_SE_QI */
 
@@ -56,6 +57,10 @@ static inline const char *ksu_qi_map_domain(const char *domain)
 static inline int ksu_qi_ctx_to_sid_force(const char *ctx, u32 len, u32 *sid)
 {
     return -ENOSYS;
+}
+
+static inline void ksu_qi_late_load_sanitize(void)
+{
 }
 
 #endif /* CONFIG_KSU_SE_QI */

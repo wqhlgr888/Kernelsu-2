@@ -5,6 +5,7 @@
  */
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/vmalloc.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
@@ -28,6 +29,7 @@ u32 g_qi_su_type;
 u32 g_qi_su_sid;
 u32 g_qi_base_types_nprim;
 bool g_qi_armed __read_mostly;
+bool g_qi_late_seqno_norm __read_mostly;
 
 static DEFINE_MUTEX(g_qi_init_mutex);
 
@@ -450,6 +452,63 @@ int __nocfi ksu_qi_ctx_to_sid_force(const char *ctx, u32 len, u32 *sid)
 #endif
 }
 
+/*
+ * In late-load (jailbreak) mode, the loader may have already reloaded the live
+ * SELinux policy or switched enforcing state after status_page was allocated,
+ * leaving status.{sequence,policyload} and live_pol->latest_granting above
+ * their stock cold-boot values.
+ *
+ * Align status_page in-place to the stock cold-boot state (matching kernel
+ * version semantics: <6.10 lazy allocation sentinel 0/0; >=6.10 pre-allocated
+ * 4/1) and arm access-seqno normalization on security_compute_av_user() without
+ * lowering live_pol->latest_granting (preserving internal kernel AVC cache
+ * consistency against selinux_avc.avc_cache.latest_notif).
+ */
+void ksu_qi_late_load_sanitize(void)
+{
+    struct selinux_policy *live_pol;
+    u32 live_seqno = 1;
+    u32 stock_seq, stock_pload, cur_enforcing;
+
+    if (!ksu_qi_active())
+        return;
+
+    mutex_lock(&selinux_state.policy_mutex);
+    live_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+    if (live_pol)
+        live_seqno = live_pol->latest_granting;
+    mutex_unlock(&selinux_state.policy_mutex);
+
+    if (live_seqno > 1)
+        WRITE_ONCE(g_qi_late_seqno_norm, true);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+    stock_seq = 4u;
+    stock_pload = 1u;
+#else
+    stock_seq = 0u;
+    stock_pload = 0u;
+#endif
+    cur_enforcing = getenforce() ? 1u : 0u;
+
+    mutex_lock(&selinux_state.status_lock);
+    if (selinux_state.status_page) {
+        struct selinux_kernel_status *status = page_address(selinux_state.status_page);
+
+        if (status->sequence != stock_seq || status->policyload != stock_pload || status->enforcing != cur_enforcing) {
+            WRITE_ONCE(status->sequence, status->sequence | 1u);
+            smp_wmb();
+            WRITE_ONCE(status->enforcing, cur_enforcing);
+            WRITE_ONCE(status->policyload, stock_pload);
+            smp_wmb();
+            WRITE_ONCE(status->sequence, stock_seq);
+            pr_info("se_qi: late-load sanitized status_page (seq=%u pload=%u enf=%u, live_seqno=%u)\n", stock_seq,
+                    stock_pload, cur_enforcing, live_seqno);
+        }
+    }
+    mutex_unlock(&selinux_state.status_lock);
+}
+
 /* ---------- KSU_FEATURE_SELINUX_HIDE (ID 4) & selinux_hide.h hooks ---------- */
 
 static int qi_feature_get(u64 *value)
@@ -498,6 +557,7 @@ void __exit ksu_selinux_hide_exit(void)
 
     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
     WRITE_ONCE(g_qi_armed, false);
+    WRITE_ONCE(g_qi_late_seqno_norm, false);
     qi_decision_remove_runtime();
     qi_decision_remove_early_lsm();
 
